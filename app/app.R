@@ -13,6 +13,7 @@ source(find_file("r", "reserves.R"))
 source(find_file("r", "expenses.R"))
 source(find_file("r", "simulate_company.R"))
 source(find_file("r", "pension.R"))
+source(find_file("r", "pension_plan.R"))
 
 # Load experience data from SQLite, if the database has been built
 est <- NULL            # Chapter 1: estimated intensities
@@ -235,6 +236,17 @@ pr_di <- price_disability(mu_game, 20, log(1 + I_PRICE), B = 12000, S = 50000, e
 pr_term <- price_term(q_game, c(250000, 0), I_PRICE, e_std)
 pr_couple <- price_couple(qx_game, qy_game, I_PRICE, 20000, 0.6, e_annuity)
 
+# Company Pension: one employer's plan, with the same 600 workers in every game
+PLAN_WORKERS <- 600
+basis_game <- pension_basis()
+members_game <- make_plan_members(PLAN_WORKERS, seed = 404)
+factors_game <- pension_factors(basis_game, tab_service)
+nc_game <- sum(mapply(function(a, n, s) normal_contribution_fast(a, n, s, basis_game, tab_service, factors_game),
+                      members_game$age, members_game$service, members_game$salary))
+al0_game <- sum(members_game$service * members_game$salary *
+                  factors_game$pre[match(members_game$age, factors_game$age)])
+epv_game <- plan_epv_contributions(members_game, basis_game, tab_service, HORIZON)
+
 products <- list(
   di = list(name = "Disability Income", chapter = "Chapter 1: Detours", icon = "\U0001F3E5",
             blurb = "Pays $12,000 a year while a customer is too sick to work, and $50,000 if they die. 20 years.",
@@ -247,7 +259,11 @@ products <- list(
   couple = list(name = "Couples Annuity", chapter = "Chapter 3: Two Lives", icon = "\U0001F491",
                 blurb = "A couple aged 65 and 62 pays once. You pay them $20,000 a year for life, and 60% to whoever lives longer.",
                 unit = "once", base = 500,
-                fair = pr_couple$G, epv_prem = pr_couple$G)
+                fair = pr_couple$G, epv_prem = pr_couple$G),
+  pension = list(name = "Company Pension", chapter = "Chapter 4: The Long Wait", icon = "\U0001F3ED",
+                 blurb = "An employer hands you its pension plan for 600 workers. You collect a contribution each year and pay every pension for life.",
+                 unit = "a year", base = 1,
+                 fair = nc_game, epv_prem = epv_game)
 )
 
 starting_capital <- function(chosen) {
@@ -294,14 +310,17 @@ run_game <- function(chosen, price_pct, outlook, seed, hard = FALSE) {
   for (id in chosen) {
     prod <- products[[id]]
     G <- prod$fair * price_pct[[id]] / 100
-    N <- sales_volume(G, prod$fair, base = prod$base, elasticity = ELASTICITY)
+    N <- if (id == "pension") PLAN_WORKERS
+         else sales_volume(G, prod$fair, base = prod$base, elasticity = ELASTICITY)
     tabs[[id]] <- switch(id,
       di = simulate_disability(N, mu_game, 20, 12000, 50000, G, e_std,
                                I_PRICE, i_path, horizon = HORIZON, shock = shock_tab),
       term = simulate_term(N, q_game, c(250000, 0), G, e_std,
                            I_PRICE, i_path, horizon = HORIZON, shock = shock_tab),
       couple = simulate_couple_annuity(N, qx_game, qy_game, 20000, 0.6, G, e_annuity,
-                                I_PRICE, i_path, horizon = HORIZON, shock = shock_tab))
+                                I_PRICE, i_path, horizon = HORIZON, shock = shock_tab),
+      pension = simulate_pension_plan(members_game, basis_game, tab_service, mult = price_pct[[id]] / 100,
+                                      i_earn = i_path, horizon = HORIZON, shock = shock_tab))
     info[[id]] <- list(G = G, N = N, pct = price_pct[[id]])
   }
   capital <- starting_capital(chosen)
@@ -376,7 +395,24 @@ pick_stories <- function(res) {
                              " so far, and the payments carry on."))
     }
   }
-  order <- c("di_a", "term_a", "couple_a", "di_b", "term_b", "couple_b")
+  if (!is.null(res$tabs$pension)) {
+    pe <- attr(res$tabs$pension, "people")
+    ret <- which(!is.na(pe$retired_at))
+    if (length(ret) > 0) {
+      r <- pe[pick(ret), ]
+      now <- if (r$state == "dead") "has since died" else "is still collecting it"
+      add("pension_a", paste0("\U0001F9D3 Worker #", r$id, " (Company Pension) retired at ", r$retired_at,
+                              " in year ", r$retired_at - r$start_age + 1, " on a pension of ",
+                              money0(r$pension), " a year, and ", now, ". Every extra year they live costs the plan more."))
+    }
+    left <- which(is.na(pe$retired_at) & pe$pension > 0 & pe$state != "dead")
+    if (length(left) > 0) {
+      r <- pe[pick(left), ]
+      add("pension_b", paste0("\U0001F44B Worker #", r$id, " (Company Pension) left the company and keeps a pension of ",
+                              money0(r$pension), " a year from age 65. Leaving early doesn't take away what they earned."))
+    }
+  }
+  order <- c("pension_a", "di_a", "term_a", "couple_a", "pension_b", "di_b", "term_b", "couple_b")
   unname(unlist(cand[intersect(order, names(cand))]))[seq_len(min(3, length(cand)))]
 }
 
@@ -412,6 +448,14 @@ headlines_for_year <- function(res, k) {
   if (!is.null(res$tabs$couple))
     out <- c(out, ae_line(res$tabs$couple, "Annuity book gains: deaths among couples %d%% above expected",
                           "Couples living longer: deaths %d%% below expected, so annuity costs rise"))
+  if (!is.null(res$tabs$pension))
+    out <- c(out, ae_line(res$tabs$pension, "Pension plan gains: pensioner deaths %d%% above expected",
+                          "Pensioners living longer: deaths %d%% below expected, so pension costs rise"))
+  if (!is.null(res$tabs$pension)) {
+    pe <- attr(res$tabs$pension, "people")
+    n_ret <- sum(!is.na(pe$retired_at) & pe$retired_at - pe$start_age + 1 == k)
+    if (n_ret >= 15) out <- c(out, paste0("Retirement wave: ", n_ret, " workers start drawing their pensions"))
+  }
   if (length(out) == 0) {
     out <- if (co$profit[k] >= 0) paste0("Quiet year: Lifetime Mutual makes ", money_m(co$profit[k]))
            else paste0("Quiet year, but Lifetime Mutual loses ", money_m(-co$profit[k]))
@@ -449,6 +493,10 @@ report_card <- function(res, final_year) {
     helped <- helped + sum(pe$exit == "died" & pe$exit_year <= final_year)
   }
   if (!is.null(res$info$couple)) helped <- helped + res$info$couple$N
+  if (!is.null(res$tabs$pension)) {
+    pe <- attr(res$tabs$pension, "people")
+    helped <- helped + sum(!is.na(pe$retired_at) & pe$retired_at - pe$start_age < final_year)
+  }
   list(grade = grade, title = title, gain = gain, bank = bank, final = final,
        paid = sum(co$claims[seq_len(final_year)]), helped = helped,
        customers = sum(sapply(res$info, function(x) x$N)),
@@ -543,8 +591,6 @@ screen_shelf <- tabPanelBody("shelf",
         choiceValues = names(products),
         selected = names(products))
   ),
-  div(class = "game-card locked", strong("\U0001F512 Company Pension"), br(),
-      "Run an employer's pension plan. Coming next."),
   div(class = "game-card locked", strong("\U0001F512 Flexible Life"), br(),
       "Customers choose what they pay. Coming later."),
   div(class = "game-card locked", strong("\U0001F512 Guaranteed Product"), br(),
@@ -578,7 +624,7 @@ screen_pricing <- tabPanelBody("pricing",
     h4("\U0001F9FE Your costs"),
     p("Agents take 50% of the first year's premium and 5% after that. Each policy costs $200 to set up
       and $50 a year to run. The annuity costs 2% of its premium plus $500 to set up, then $50 a year.
-      The fair price already includes these.")
+      The fair price already includes these. The pension plan has no costs of its own: the employer runs it.")
   ),
   actionButton("back_shelf", "\u25C0 Back"),
   actionButton("run", "Run the 20 years \u25B6", class = "btn-primary btn-lg")
@@ -654,7 +700,9 @@ game_server <- function(input, output, session) {
       prod <- products[[id]]
       card(
         h4(paste(prod$icon, prod$name)),
-        sliderInput(paste0("price_", id), "Your price, as a % of the fair price",
+        sliderInput(paste0("price_", id),
+                    if (id == "pension") "Contribution, as a % of the recommended contribution"
+                    else "Your price, as a % of the fair price",
                     min = 70, max = 150, value = 100, step = 1, post = "%", width = "100%"),
         uiOutput(paste0("price_info_", id))
       )
@@ -668,6 +716,13 @@ game_server <- function(input, output, session) {
       pct_val <- input[[paste0("price_", pid)]]
       req(pct_val)
       G <- prod$fair * pct_val / 100
+      if (pid == "pension") {
+        return(tagList(
+          p(strong(paste0("Contributions: about ", money0(G), " in year 1")),
+            paste0("   (recommended ", money0(prod$fair), ")")),
+          p(paste0("The employer also hands over ", money_m(al0_game), " to cover the pensions its ",
+                   PLAN_WORKERS, " workers have already earned."))))
+      }
       N <- sales_volume(G, prod$fair, base = prod$base, elasticity = ELASTICITY)
       tagList(
         p(strong(paste0("Price: ", money(G), " ", prod$unit)),
@@ -833,6 +888,14 @@ game_server <- function(input, output, session) {
       inf <- res$info[[id]]
       nm <- products[[id]]$name
       cust <- formatC(inf$N, format = "d", big.mark = ",")
+      if (id == "pension") {
+        return(if (inf$pct < 97) paste0(nm, ": contributions ", 100 - inf$pct,
+                                        "% below the recommended rate, so the plan was underfunded every year.")
+               else if (inf$pct > 103) paste0(nm, ": contributions ", inf$pct - 100,
+                                              "% above the recommended rate, so the plan built up a cushion (paid for by the employer).")
+               else paste0(nm, ": contributions at the recommended rate, so the plan breaks even on average. ",
+                           "Pensions are paid for decades, so the interest you earn matters more than anything."))
+      }
       if (inf$pct < 97) {
         paste0(nm, ": priced ", 100 - inf$pct, "% below fair, so each policy loses money on average, and the low price brought in ",
                cust, " customers.")
