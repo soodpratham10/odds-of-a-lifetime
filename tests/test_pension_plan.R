@@ -67,3 +67,20 @@ test_that("the fair contribution breaks even, and 80% of it does not", {
   people <- attr(fair, "people")
   expect_equal(sum(people$state != "dead"), fair$in_force[20])
 })
+
+test_that("expected value of the fair contributions", {
+  # No exits before 65: the accrued liability handed over plus two normal contributions
+  # is exactly what is needed for the reserve at 65, two years later
+  mem <- data.frame(age = 63, service = 10, salary = 60000)
+  epv <- plan_epv_contributions(mem, basis, t3, horizon = 2)
+  expect_equal(epv, 1.05^-2 * accrued_liability(65, 12, 60000 * 1.03^2, basis, t3))
+  f <- pension_factors(basis, t3)
+  nc <- normal_contribution_fast(63, 10, 60000, basis, t3, f) +
+    normal_contribution_fast(64, 11, 60000 * 1.03, basis, t3, f) / 1.05
+  expect_equal(epv, accrued_liability(63, 10, 60000, basis, t3) + nc)
+  # A simulated plan collects close to the expected amount
+  mem <- make_plan_members(600, seed = 404)
+  sim <- simulate_pension_plan(mem, basis, service_table(), seed = 5)
+  pv <- sum(sim$premiums * 1.05^-(0:19))
+  expect_equal(pv, plan_epv_contributions(mem, basis, service_table()), tolerance = 0.05)
+})

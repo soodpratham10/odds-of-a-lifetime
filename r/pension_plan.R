@@ -94,3 +94,28 @@ simulate_pension_plan <- function(members, basis, table, mult = 1, i_earn = basi
   attr(out, "al0") <- al0
   out
 }
+
+# Expected present value at the start of the fair contributions over the game's horizon:
+# the accrued liability handed over now, plus the normal contribution of each member
+# still working at the start of each year (after that year's retirements).
+plan_epv_contributions <- function(members, basis, table, horizon = 20) {
+  f <- pension_factors(basis, table, "PUC")
+  v <- 1 / (1 + basis$i)
+  total <- 0
+  for (j in seq_len(nrow(members))) {
+    x <- members$age[j]
+    n <- members$service[j]
+    S <- members$salary[j]
+    total <- total + n * S * f$pre[match(x, f$age)]
+    p <- 1
+    for (k in 0:(horizon - 1)) {
+      a <- x + k
+      if (a >= basis$nra) break
+      r <- match(a, table$age)
+      p <- p * (1 - table$r[r])
+      total <- total + p * v^k * normal_contribution_fast(a, n + k, S * (1 + basis$g)^k, basis, table, f)
+      p <- p * (1 - table$w[r] - table$i[r] - table$d[r])
+    }
+  }
+  total
+}
