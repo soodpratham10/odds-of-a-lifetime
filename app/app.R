@@ -12,6 +12,7 @@ source(find_file("r", "experience.R"))
 source(find_file("r", "reserves.R"))
 source(find_file("r", "expenses.R"))
 source(find_file("r", "simulate_company.R"))
+source(find_file("r", "pension.R"))
 
 # Load experience data from SQLite, if the database has been built
 est <- NULL            # Chapter 1: estimated intensities
@@ -153,6 +154,48 @@ tab_couple <- tabPanel("Chapter 3: Two Lives",
                            note
                          )
                        )
+)
+
+# ---------- Chapter 4: The Long Wait (pensions) ----------
+tab_service <- service_table()   # my own illustrative service table (r/pension.R)
+
+tab_pension <- tabPanel("Chapter 4: The Long Wait",
+                        sidebarLayout(
+                          sidebarPanel(
+                            h4("The employee"),
+                            sliderInput("pe_x", "Age today (x)", min = 25, max = 64, value = 45, step = 1),
+                            sliderInput("pe_n", "Years of service so far", min = 0, max = 40, value = 15, step = 1),
+                            numericInput("pe_s", "Salary this year", value = 70000, min = 10000, step = 1000),
+                            h4("The plan"),
+                            sliderInput("pe_alpha", "Accrual rate (pension per year of service)", min = 0.005,
+                                        max = 0.03, value = 0.015, step = 0.0025),
+                            sliderInput("pe_g", "Salary growth each year", min = 0, max = 0.06, value = 0.03,
+                                        step = 0.005),
+                            sliderInput("pe_i", "Valuation interest rate", min = 0.01, max = 0.08, value = 0.05,
+                                        step = 0.005),
+                            h4("A DC plan over the same career"),
+                            sliderInput("pe_dc", "Contribution rate (share of salary)", min = 0, max = 0.25,
+                                        value = 0.12, step = 0.01),
+                            sliderInput("pe_ret", "Fund return each year", min = 0, max = 0.08, value = 0.05,
+                                        step = 0.005)
+                          ),
+                          mainPanel(
+                            p(em("An employer promises a pension: a share of final average salary for each year
+            of service. How much should it set aside for that promise today, and each year from now on?")),
+                            h3("Results"),
+                            tableOutput("pe_results"),
+                            h3("How the promise builds up while the employee stays"),
+                            plotOutput("pe_plot", height = "350px"),
+                            p(em("Pension: accrual rate x years of service x average of the last 3 years' salaries,
+            paid yearly in advance for life from 65 (reduced 4% a year if taken from 60). Leavers keep a
+            deferred pension from 65; death in service pays nothing. Exits follow my own illustrative
+            service table, and mortality is Makeham with the parameters of the SOA Standard Ultimate
+            Life Table. PUC projects salaries to the exit age; TUC uses the salaries earned so far.
+            The DC comparison pays the same share of salary into a fund over the whole career and
+            buys a life annuity at 65 at the valuation interest rate.")),
+                            note
+                          )
+                        )
 )
 
 
@@ -580,7 +623,7 @@ tab_how <- tabPanel("\U0001F4D6 How it works",
     reserves (Thiele's equation for disability, the recursion for term life and the annuity)."),
   p("Below are the calculators from the project, one per chapter. Change an assumption and see what
     happens to the price."),
-  tabsetPanel(tab_disability, tab_lapse, tab_couple),
+  tabsetPanel(tab_disability, tab_lapse, tab_couple, tab_pension),
   p(a("See the code and the maths on GitHub", href = "https://github.com/soodpratham10/odds-of-a-lifetime",
       target = "_blank"))
 )
@@ -1099,6 +1142,60 @@ calculator_server <- function(input, output, session) {
              col = c("#2a9d8f", "#e9c46a"), pch = 19, lwd = 2)
     })
   }
+
+  # ----- Chapter 4 -----
+  pe <- reactive({
+    validate(need(input$pe_n <= input$pe_x - 18, "Years of service can't be more than age minus 18."),
+             need(isTRUE(input$pe_s > 0), "Enter a salary above zero."))
+    b <- pension_basis(alpha = input$pe_alpha, g = input$pe_g, i = input$pe_i)
+    x <- input$pe_x
+    n <- input$pe_n
+    S <- input$pe_s
+    ann65 <- annuity_due_at(b$nra, b$i)
+    start <- x - n                     # age when the career started
+    S_start <- S / (1 + b$g)^n         # salary at that age
+    db_rr <- db_replacement_ratio(x, n, S, b)
+    list(b = b, x = x, n = n, S = S,
+         puc = accrued_liability(x, n, S, b, tab_service, "PUC"),
+         tuc = accrued_liability(x, n, S, b, tab_service, "TUC"),
+         nc_puc = normal_contribution(x, n, S, b, tab_service, "PUC"),
+         nc_tuc = normal_contribution(x, n, S, b, tab_service, "TUC"),
+         db_rr = db_rr,
+         dc_rr = dc_replacement_ratio(input$pe_dc, S_start, start, b$nra, b$g, input$pe_ret, ann65),
+         dc_need = dc_contribution_rate(db_rr, S_start, start, b$nra, b$g, input$pe_ret, ann65))
+  })
+  
+  output$pe_results <- renderTable({
+    r <- pe()
+    data.frame(
+      Item = c("Accrued liability today (PUC)",
+               "Accrued liability today (TUC)",
+               "Normal contribution this year (PUC)",
+               "Normal contribution this year (TUC)",
+               "DB pension at 65, as a share of final salary",
+               "DC pension at 65 from the same career",
+               "DC contribution rate needed to match the DB pension"),
+      Value = c(money(r$puc), money(r$tuc),
+                sprintf("%s (%s of salary)", money(r$nc_puc), pct(r$nc_puc / r$S)),
+                sprintf("%s (%s of salary)", money(r$nc_tuc), pct(r$nc_tuc / r$S)),
+                pct(r$db_rr), pct(r$dc_rr), pct(r$dc_need))
+    )
+  })
+  
+  output$pe_plot <- renderPlot({
+    r <- pe()
+    ages <- r$x:r$b$nra
+    t <- ages - r$x
+    sal <- r$S * (1 + r$b$g)^t
+    al <- function(method) {
+      mapply(function(a, k, s) accrued_liability(a, r$n + k, s, r$b, tab_service, method), ages, t, sal)
+    }
+    matplot(ages, cbind(al("PUC"), al("TUC")) / 1000, type = "l", lty = 1, lwd = 2,
+            col = c("#2a9d8f", "#e76f51"),
+            xlab = "Age", ylab = "Accrued liability ($ thousands)")
+    legend("topleft", legend = c("Projected unit credit (PUC)", "Traditional unit credit (TUC)"),
+           col = c("#2a9d8f", "#e76f51"), lty = 1, lwd = 2)
+  })
 }
 
 server <- function(input, output, session) {
